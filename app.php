@@ -76,6 +76,54 @@ db_run('INSERT IGNORE INTO mapel_jurusan (mapel_id,jurusan_id)
     CROSS JOIN jurusan j
     WHERE NOT EXISTS (SELECT 1 FROM mapel_jurusan mj WHERE mj.mapel_id=m.mapel_id)');
 
+$attendanceApprovalColumnAdded = false;
+$attendanceApprovalColumn = db_all("SELECT COLUMN_DEFAULT FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND COLUMN_NAME='status_persetujuan'");
+$attendanceApprovalDefaultNeedsUpdate = $attendanceApprovalColumn && (string)$attendanceApprovalColumn[0]['COLUMN_DEFAULT'] !== 'Menunggu';
+if (!$attendanceApprovalColumn) {
+    db_run("ALTER TABLE presensi_siswa ADD COLUMN status_persetujuan ENUM('Menunggu','Disetujui') NOT NULL DEFAULT 'Menunggu' AFTER status");
+    $attendanceApprovalColumnAdded = true;
+}
+if (!db_all("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND COLUMN_NAME='sumber_input'")) {
+    db_run("ALTER TABLE presensi_siswa ADD COLUMN sumber_input ENUM('Wali Kelas','Guru Piket','Guru Mapel') NOT NULL DEFAULT 'Guru Mapel' AFTER status_persetujuan");
+}
+if (!db_all("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND COLUMN_NAME='diinput_oleh'")) {
+    db_run('ALTER TABLE presensi_siswa ADD COLUMN diinput_oleh INT DEFAULT NULL AFTER sumber_input');
+}
+if (!db_all("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND COLUMN_NAME='disetujui_oleh'")) {
+    db_run('ALTER TABLE presensi_siswa ADD COLUMN disetujui_oleh INT DEFAULT NULL AFTER diinput_oleh');
+}
+if ($attendanceApprovalColumnAdded) {
+    db_run('UPDATE presensi_siswa SET status_persetujuan="Disetujui" WHERE status="Hadir"');
+}
+if ($attendanceApprovalDefaultNeedsUpdate) {
+    db_run('UPDATE presensi_siswa SET status_persetujuan="Menunggu" WHERE status IN ("Izin","Sakit","Alpha") AND sumber_input="Guru Mapel" AND diinput_oleh IS NULL AND disetujui_oleh IS NULL');
+    db_run("ALTER TABLE presensi_siswa MODIFY COLUMN status_persetujuan ENUM('Menunggu','Disetujui') NOT NULL DEFAULT 'Menunggu'");
+}
+$attendanceClassColumn = db_all("SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND COLUMN_NAME='kelas_id'");
+if (!$attendanceClassColumn) {
+    db_run('ALTER TABLE presensi_siswa ADD COLUMN kelas_id INT DEFAULT NULL AFTER jadwal_id');
+}
+if (db_all('SELECT presensi_id FROM presensi_siswa WHERE kelas_id IS NULL LIMIT 1')) {
+    db_run('UPDATE presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id SET p.kelas_id=j.kelas_id WHERE p.kelas_id IS NULL');
+}
+if (db_all('SELECT presensi_id FROM presensi_siswa WHERE kelas_id IS NULL LIMIT 1')) {
+    throw new RuntimeException('Kelas pada data presensi lama tidak dapat ditentukan dari jadwal.');
+}
+$attendanceClassColumn = db_all("SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND COLUMN_NAME='kelas_id'");
+if ($attendanceClassColumn && $attendanceClassColumn[0]['IS_NULLABLE'] === 'YES') {
+    db_run('ALTER TABLE presensi_siswa MODIFY COLUMN kelas_id INT NOT NULL');
+}
+if (!db_all("SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND INDEX_NAME='presensi_siswa_kelas_id'")) {
+    db_run('ALTER TABLE presensi_siswa ADD KEY presensi_siswa_kelas_id (kelas_id)');
+}
+if (!db_all("SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND COLUMN_NAME='kelas_id' AND REFERENCED_TABLE_NAME='kelas'")) {
+    db_run('ALTER TABLE presensi_siswa ADD CONSTRAINT presensi_siswa_kelas_ibfk FOREIGN KEY (kelas_id) REFERENCES kelas (kelas_id) ON DELETE CASCADE ON UPDATE CASCADE');
+}
+$attendanceLessonColumn = db_all("SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='presensi_siswa' AND COLUMN_NAME='jadwal_id'");
+if ($attendanceLessonColumn && $attendanceLessonColumn[0]['IS_NULLABLE'] === 'NO') {
+    db_run('ALTER TABLE presensi_siswa MODIFY COLUMN jadwal_id INT DEFAULT NULL');
+}
+
 function profile_account_config(string $role): array
 {
     if ($role === 'Admin Utama') {
@@ -315,7 +363,10 @@ if (in_array((string)($_SESSION['role'] ?? ''), $availableTeacherRoles, true)) {
         header('Location: login.php');
         exit;
     }
-    $_SESSION['roles'] = array_values(array_intersect($availableTeacherRoles, explode(',', (string)$currentTeacher[0]['peran'])));
+    $storedTeacherRoles = explode(',', (string)$currentTeacher[0]['peran']);
+    $_SESSION['roles'] = in_array('Guru Mapel', $storedTeacherRoles, true) ? ['Guru Mapel'] : [];
+    $hasPiketSchedule = (bool)db_all('SELECT piket_guru_id FROM jadwal_piket_guru WHERE guru_id=? LIMIT 1', 'i', [(int)$_SESSION['account_id']]);
+    if ($hasPiketSchedule) $_SESSION['roles'][] = 'Guru Piket';
     $hasHomeroomClass = (bool)db_all('SELECT kelas_id FROM kelas WHERE wali_kelas_id=? LIMIT 1', 'i', [(int)$_SESSION['account_id']]);
     if ($hasHomeroomClass) {
         $_SESSION['roles'][] = 'Wali Kelas';
@@ -378,9 +429,9 @@ $menuIcons = [
 ];
 $menus = [
     'Admin Utama' => ['home' => 'Ringkasan', 'guru' => 'Data Guru', 'siswa' => 'Data Siswa', 'kelas' => 'Kelas', 'mapel' => 'Mata Pelajaran', 'tingkat' => 'Tingkat Kelas', 'jadwal' => 'Jadwal KBM', 'piket' => 'Jadwal Piket', 'pengumuman' => 'Pengumuman', 'jenis_pelanggaran' => 'Jenis Pelanggaran'],
-    'Guru Mapel' => ['home' => 'Ringkasan', 'jadwal' => 'Jadwal Mengajar', 'presensi' => 'Presensi Siswa', 'nilai' => 'Input Nilai', 'piket' => 'Jadwal Piket Guru'],
-    'Guru Piket' => ['home' => 'Ringkasan', 'piket' => 'Jadwal Piket', 'pelanggaran' => 'Catatan Ketertiban'],
-    'Wali Kelas' => ['home' => 'Ringkasan', 'kelas' => 'Data Kelas', 'presensi' => 'Presensi Siswa', 'nilai' => 'Input Nilai', 'piket' => 'Piket Kelas', 'prestasi' => 'Prestasi Siswa'],
+    'Guru Mapel' => ['home' => 'Ringkasan', 'jadwal' => 'Jadwal Mengajar', 'presensi' => 'Absensi Hari Ini', 'nilai' => 'Input Nilai', 'piket' => 'Jadwal Piket Guru'],
+    'Guru Piket' => ['home' => 'Ringkasan', 'presensi' => 'Input Piket', 'piket' => 'Jadwal Piket', 'pelanggaran' => 'Catatan Ketertiban'],
+    'Wali Kelas' => ['home' => 'Ringkasan', 'kelas' => 'Data Kelas', 'presensi' => 'Absensi & Persetujuan', 'nilai' => 'Input Nilai', 'piket' => 'Piket Kelas', 'prestasi' => 'Prestasi Siswa'],
     'Siswa' => [
         'home' => 'Dashboard Saya',
         'jadwal_saya' => 'Jadwal Pelajaran',
@@ -487,11 +538,19 @@ try {
                 $teacher = $teacherId ? db_all('SELECT guru_id,peran FROM guru WHERE guru_id=?', 'i', [$teacherId]) : [];
                 if ($teacherId && !$teacher) throw new RuntimeException('Data guru tidak ditemukan.');
                 $oldRoles = $teacher ? explode(',', (string)$teacher[0]['peran']) : [];
-                $preservedRoles = in_array('Wali Kelas', $oldRoles, true) ? ['Wali Kelas'] : [];
-                $selectedRoles = $teacher
-                    ? array_values(array_intersect(['Guru Mapel', 'Guru Piket'], $oldRoles))
-                    : ['Guru Mapel'];
-                if (!$selectedRoles && !$preservedRoles) $selectedRoles = ['Guru Mapel'];
+                $hasHomeroomClass = $teacherId && db_all('SELECT kelas_id FROM kelas WHERE wali_kelas_id=? LIMIT 1', 'i', [$teacherId]);
+                $hasPiketSchedule = $teacherId && db_all('SELECT piket_guru_id FROM jadwal_piket_guru WHERE guru_id=? LIMIT 1', 'i', [$teacherId]);
+                $preservedRoles = [];
+                if ($hasPiketSchedule) $preservedRoles[] = 'Guru Piket';
+                if ($hasHomeroomClass) $preservedRoles[] = 'Wali Kelas';
+                $selectedRoles = $_POST['peran'] ?? [];
+                if (!is_array($selectedRoles)) throw new RuntimeException('Pilihan peran guru tidak valid.');
+                foreach ($selectedRoles as $selectedRole) {
+                    if (!is_string($selectedRole)) throw new RuntimeException('Pilihan peran guru tidak valid.');
+                }
+                $selectedRoles = array_values(array_unique($selectedRoles));
+                if (array_diff($selectedRoles, ['Guru Mapel'])) throw new RuntimeException('Peran guru tidak valid.');
+                if (!$selectedRoles && !$preservedRoles) throw new RuntimeException('Pilih sedikitnya satu peran untuk akun guru.');
                 $roleValue = implode(',', array_values(array_intersect($availableTeacherRoles, array_merge($selectedRoles, $preservedRoles))));
                 $email = trim((string)($_POST['email'] ?? ''));
                 $phone = trim((string)($_POST['no_hp'] ?? ''));
@@ -500,7 +559,6 @@ try {
                     if ($password !== '' && strlen($password) < 10) throw new RuntimeException('Password baru minimal 10 karakter.');
                     $roleLinks = [
                         'Guru Mapel' => [['jadwal_pelajaran', 'guru_id']],
-                        'Guru Piket' => [['jadwal_piket_guru', 'guru_id'], ['pelanggaran_siswa', 'guru_piket_id']],
                         'Wali Kelas' => [['kelas', 'wali_kelas_id']],
                     ];
                     foreach ($roleLinks as $linkedRole => $links) {
@@ -788,7 +846,7 @@ try {
                 $teacherId = (int)($_POST['guru_id'] ?? 0);
                 $dutyId = (int)($_POST['piket_guru_id'] ?? 0);
                 if (!$teacherId || !in_array($v['hari'], ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat'], true)) throw new RuntimeException('Guru atau hari piket tidak valid.');
-                if (!db_all("SELECT g.guru_id FROM guru g WHERE g.guru_id=? AND (FIND_IN_SET('Guru Mapel',g.peran)>0 OR FIND_IN_SET('Guru Piket',g.peran)>0 OR EXISTS (SELECT 1 FROM kelas k WHERE k.wali_kelas_id=g.guru_id))", 'i', [$teacherId])) throw new RuntimeException('Pilih guru yang terdaftar sebagai guru atau wali kelas.');
+                if (!db_all('SELECT guru_id FROM guru WHERE guru_id=?', 'i', [$teacherId])) throw new RuntimeException('Pilih guru dari data yang tersedia.');
                 if ($dutyId) {
                     if (!db_all('SELECT piket_guru_id FROM jadwal_piket_guru WHERE piket_guru_id=?', 'i', [$dutyId])) throw new RuntimeException('Jadwal piket guru tidak ditemukan.');
                     db_run('UPDATE jadwal_piket_guru SET guru_id=?,hari=?,lokasi_piket=? WHERE piket_guru_id=?', 'issi', [$teacherId, $v['hari'], trim((string)($_POST['lokasi_piket'] ?? '')), $dutyId]);
@@ -854,41 +912,67 @@ try {
                 $notice = 'Jadwal piket kelas berhasil dihapus.';
                 break;
             case 'save_attendance':
-                if (!has_role('Guru Mapel') && !has_role('Wali Kelas')) throw new RuntimeException('Hanya Guru Mapel atau Wali Kelas yang dapat menginput presensi.');
-                $lessonId = (int)($_POST['jadwal_id'] ?? 0);
+                if (!has_role('Guru Piket') && !has_role('Wali Kelas')) throw new RuntimeException('Hanya Guru Piket atau Wali Kelas yang dapat menginput absensi.');
+                $lessonId = null;
+                $classId = (int)($_POST['kelas_id'] ?? 0);
                 $studentId = (int)($_POST['siswa_id'] ?? 0);
                 $attendanceId = (int)($_POST['presensi_id'] ?? 0);
                 $date = (string)($_POST['tanggal'] ?? '');
                 $status = (string)($_POST['status'] ?? '');
-                $lesson = has_role('Wali Kelas')
-                    ? db_all('SELECT j.kelas_id FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id WHERE j.jadwal_id=? AND k.wali_kelas_id=?', 'ii', [$lessonId, $accountId])
-                    : db_all('SELECT kelas_id FROM jadwal_pelajaran WHERE jadwal_id=? AND guru_id=?', 'ii', [$lessonId, $accountId]);
-                if (!$lesson || !db_all('SELECT siswa_id FROM siswa WHERE siswa_id=? AND kelas_id=?', 'ii', [$studentId, (int)$lesson[0]['kelas_id']])) throw new RuntimeException('Siswa tidak berada di kelas yang dapat Anda kelola pada jadwal tersebut.');
-                if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || !in_array($status, ['Hadir', 'Izin', 'Sakit', 'Alpha'], true)) throw new RuntimeException('Tanggal atau status presensi tidak valid.');
-                if ($attendanceId) {
-                    $ownedAttendance = has_role('Wali Kelas')
-                        ? db_all('SELECT p.presensi_id FROM presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id JOIN kelas k ON k.kelas_id=j.kelas_id WHERE p.presensi_id=? AND k.wali_kelas_id=?', 'ii', [$attendanceId, $accountId])
-                        : db_all('SELECT p.presensi_id FROM presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id WHERE p.presensi_id=? AND j.guru_id=?', 'ii', [$attendanceId, $accountId]);
-                    if (!$ownedAttendance) throw new RuntimeException('Presensi ini bukan data yang Anda kelola.');
-                    if (db_all('SELECT presensi_id FROM presensi_siswa WHERE jadwal_id=? AND siswa_id=? AND tanggal=? AND presensi_id<>?', 'iisi', [$lessonId, $studentId, $date, $attendanceId])) throw new RuntimeException('Presensi untuk siswa, jadwal, dan tanggal tersebut sudah tercatat.');
-                    db_run('UPDATE presensi_siswa SET jadwal_id=?,siswa_id=?,tanggal=?,status=? WHERE presensi_id=?', 'iissi', [$lessonId, $studentId, $date, $status, $attendanceId]);
-                    $notice = 'Presensi berhasil diperbarui.';
-                } else {
-                    $existing = db_all('SELECT presensi_id FROM presensi_siswa WHERE jadwal_id=? AND siswa_id=? AND tanggal=?', 'iis', [$lessonId, $studentId, $date]);
-                    if ($existing) db_run('UPDATE presensi_siswa SET status=? WHERE presensi_id=?', 'si', [$status, (int)$existing[0]['presensi_id']]);
-                    else db_run('INSERT INTO presensi_siswa (jadwal_id,siswa_id,tanggal,status) VALUES (?,?,?,?)', 'iiss', [$lessonId, $studentId, $date, $status]);
-                    $notice = 'Presensi berhasil disimpan.';
+                if ($attendanceId) throw new RuntimeException('Absensi yang sudah dikirim tidak dapat diubah dari formulir input.');
+                $today = new DateTimeImmutable('now', new DateTimeZone('Asia/Jakarta'));
+                $validDate = DateTimeImmutable::createFromFormat('!Y-m-d', $date, new DateTimeZone('Asia/Jakarta'));
+                if (!$validDate || $validDate->format('Y-m-d') !== $date || $date !== $today->format('Y-m-d') || !in_array($status, ['Izin', 'Sakit', 'Alpha'], true)) {
+                    throw new RuntimeException('Absensi hanya dapat dicatat untuk siswa tidak hadir pada tanggal hari ini.');
                 }
+                if (has_role('Wali Kelas')) {
+                    $lessonId = (int)($_POST['jadwal_id'] ?? 0);
+                    $lesson = db_all('SELECT j.jadwal_id,j.kelas_id FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id WHERE j.jadwal_id=? AND k.wali_kelas_id=? AND j.tahun_ajaran_id=?', 'iii', [$lessonId, $accountId, $activeAcademicYear['tahun_ajaran_id']]);
+                    if (!$lesson) throw new RuntimeException('Pilih jadwal dari kelas yang Anda walikan.');
+                    $classId = (int)$lesson[0]['kelas_id'];
+                } else {
+                    if (!$classId || !db_all('SELECT kelas_id FROM kelas WHERE kelas_id=?', 'i', [$classId])) throw new RuntimeException('Pilih kelas yang valid.');
+                }
+                if (!db_all('SELECT siswa_id FROM siswa WHERE siswa_id=? AND kelas_id=?', 'ii', [$studentId, $classId])) throw new RuntimeException('Siswa tidak berada di kelas yang dipilih atau dapat Anda kelola.');
+                $existingAttendance = has_role('Wali Kelas')
+                    ? db_all('SELECT presensi_id FROM presensi_siswa WHERE jadwal_id=? AND siswa_id=? AND tanggal=?', 'iis', [$lessonId, $studentId, $date])
+                    : db_all('SELECT presensi_id FROM presensi_siswa WHERE siswa_id=? AND tanggal=? LIMIT 1', 'is', [$studentId, $date]);
+                if ($existingAttendance) {
+                    throw new RuntimeException('Absensi siswa pada tanggal ini sudah tercatat.');
+                }
+                $approvalStatus = has_role('Wali Kelas') ? 'Disetujui' : 'Menunggu';
+                $inputSource = has_role('Wali Kelas') ? 'Wali Kelas' : 'Guru Piket';
+                $approverId = has_role('Wali Kelas') ? $accountId : null;
+                db_run(
+                    'INSERT INTO presensi_siswa (jadwal_id,kelas_id,siswa_id,tanggal,status,status_persetujuan,sumber_input,diinput_oleh,disetujui_oleh) VALUES (?,?,?,?,?,?,?,?,?)',
+                    'iiissssii',
+                    [$lessonId, $classId, $studentId, $date, $status, $approvalStatus, $inputSource, $accountId, $approverId]
+                );
+                $notice = has_role('Wali Kelas')
+                    ? 'Absensi siswa berhasil dicatat dan langsung disetujui.'
+                    : 'Absensi berhasil dikirim dan menunggu persetujuan wali kelas.';
+                break;
+            case 'approve_attendance':
+                if (!has_role('Wali Kelas')) throw new RuntimeException('Hanya Wali Kelas yang dapat menyetujui absensi.');
+                $attendanceId = (int)($_POST['presensi_id'] ?? 0);
+                $pendingAttendance = db_all(
+                    'SELECT p.presensi_id FROM presensi_siswa p JOIN kelas k ON k.kelas_id=p.kelas_id WHERE p.presensi_id=? AND k.wali_kelas_id=? AND p.status_persetujuan="Menunggu" AND p.status<>"Hadir"',
+                    'ii',
+                    [$attendanceId, $accountId]
+                );
+                if (!$attendanceId || !$pendingAttendance) throw new RuntimeException('Pengajuan absensi tidak ditemukan atau bukan milik kelas yang Anda walikan.');
+                db_run('UPDATE presensi_siswa SET status_persetujuan="Disetujui",disetujui_oleh=? WHERE presensi_id=? AND status_persetujuan="Menunggu"', 'ii', [$accountId, $attendanceId]);
+                $notice = 'Pengajuan absensi berhasil disetujui.';
                 break;
             case 'delete_attendance':
-                if (!has_role('Guru Mapel') && !has_role('Wali Kelas')) throw new RuntimeException('Hanya Guru Mapel atau Wali Kelas yang dapat menghapus presensi.');
+                if (!has_role('Guru Piket') && !has_role('Wali Kelas')) throw new RuntimeException('Anda tidak berhak menghapus pengajuan absensi.');
                 $attendanceId = (int)($_POST['presensi_id'] ?? 0);
                 $ownedAttendance = has_role('Wali Kelas')
-                    ? db_all('SELECT p.presensi_id FROM presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id JOIN kelas k ON k.kelas_id=j.kelas_id WHERE p.presensi_id=? AND k.wali_kelas_id=?', 'ii', [$attendanceId, $accountId])
-                    : db_all('SELECT p.presensi_id FROM presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id WHERE p.presensi_id=? AND j.guru_id=?', 'ii', [$attendanceId, $accountId]);
+                    ? db_all('SELECT p.presensi_id FROM presensi_siswa p JOIN kelas k ON k.kelas_id=p.kelas_id WHERE p.presensi_id=? AND k.wali_kelas_id=?', 'ii', [$attendanceId, $accountId])
+                    : db_all('SELECT presensi_id FROM presensi_siswa WHERE presensi_id=? AND diinput_oleh=? AND status_persetujuan="Menunggu"', 'ii', [$attendanceId, $accountId]);
                 if (!$attendanceId || !$ownedAttendance) throw new RuntimeException('Presensi ini bukan data yang Anda kelola.');
                 db_run('DELETE FROM presensi_siswa WHERE presensi_id=?', 'i', [$attendanceId]);
-                $notice = 'Presensi berhasil dihapus.';
+                $notice = 'Pengajuan absensi berhasil dihapus.';
                 break;
             case 'save_grade':
                 if (!has_role('Guru Mapel') && !has_role('Wali Kelas')) throw new RuntimeException('Hanya Guru Mapel atau Wali Kelas yang dapat menginput nilai.');
@@ -1064,23 +1148,27 @@ $classes = db_all('SELECT k.kelas_id,k.nama_kelas,k.tingkat_kelas_id,k.jurusan,t
 $gradeLevels = db_all('SELECT tingkat_kelas_id,nama_tingkat,urutan FROM tingkat_kelas ORDER BY urutan,nama_tingkat');
 $majors = db_all('SELECT jurusan_id,nama_jurusan FROM jurusan ORDER BY nama_jurusan');
 $subjectTeachers = db_all("SELECT guru_id,nama_guru FROM guru WHERE FIND_IN_SET('Guru Mapel',peran)>0 ORDER BY nama_guru");
-$dutyTeachers = db_all("SELECT g.guru_id,g.nama_guru FROM guru g WHERE FIND_IN_SET('Guru Mapel',g.peran)>0 OR FIND_IN_SET('Guru Piket',g.peran)>0 OR EXISTS (SELECT 1 FROM kelas k WHERE k.wali_kelas_id=g.guru_id) ORDER BY g.nama_guru");
+$dutyTeachers = db_all('SELECT guru_id,nama_guru FROM guru ORDER BY nama_guru');
 $classBeingEdited = $role === 'Admin Utama' && $module === 'kelas' ? max(0, (int)($_GET['edit_kelas'] ?? 0)) : 0;
 $classGuardians = db_all(
     'SELECT g.guru_id,g.nama_guru FROM guru g WHERE NOT EXISTS (SELECT 1 FROM kelas k WHERE k.wali_kelas_id=g.guru_id AND k.kelas_id<>?) OR EXISTS (SELECT 1 FROM kelas k WHERE k.wali_kelas_id=g.guru_id AND k.kelas_id=?) ORDER BY g.nama_guru',
     'ii',
     [$classBeingEdited, $classBeingEdited]
 );
-$students = db_all('SELECT siswa_id,nama_siswa FROM siswa ORDER BY nama_siswa');
+$students = db_all('SELECT siswa_id,nama_siswa,kelas_id FROM siswa ORDER BY nama_siswa');
 $violationTypes = db_all('SELECT jenis_pelanggaran_id,nama_pelanggaran,poin,CONCAT(nama_pelanggaran," — ",poin," poin") AS label FROM jenis_pelanggaran ORDER BY nama_pelanggaran');
 $guardianStudents = db_all('SELECT s.siswa_id,s.nama_siswa FROM siswa s JOIN kelas k ON k.kelas_id=s.kelas_id WHERE k.wali_kelas_id=? ORDER BY s.nama_siswa', 'i', [(int)$_SESSION['account_id']]);
 $teacherStudents = has_role('Wali Kelas')
     ? $guardianStudents
-    : db_all('SELECT DISTINCT s.siswa_id,s.nama_siswa FROM siswa s JOIN jadwal_pelajaran j ON j.kelas_id=s.kelas_id WHERE j.guru_id=? ORDER BY s.nama_siswa', 'i', [(int)$_SESSION['account_id']]);
+    : (has_role('Guru Piket')
+        ? $students
+        : db_all('SELECT DISTINCT s.siswa_id,s.nama_siswa FROM siswa s JOIN jadwal_pelajaran j ON j.kelas_id=s.kelas_id WHERE j.guru_id=? AND j.tahun_ajaran_id=? ORDER BY s.nama_siswa', 'ii', [(int)$_SESSION['account_id'], (int)$activeAcademicYear['tahun_ajaran_id']]));
 $subjects = db_all('SELECT m.mapel_id,m.kode_mapel,m.nama_mapel,GROUP_CONCAT(DISTINCT mt.tingkat_kelas_id ORDER BY t.urutan SEPARATOR ",") AS grade_ids,GROUP_CONCAT(DISTINCT mj.jurusan_id ORDER BY mj.jurusan_id SEPARATOR ",") AS major_ids FROM mata_pelajaran m JOIN mapel_tingkat_kelas mt ON mt.mapel_id=m.mapel_id JOIN tingkat_kelas t ON t.tingkat_kelas_id=mt.tingkat_kelas_id JOIN mapel_jurusan mj ON mj.mapel_id=m.mapel_id GROUP BY m.mapel_id,m.kode_mapel,m.nama_mapel ORDER BY m.nama_mapel');
 $lessons = has_role('Wali Kelas')
-    ? db_all('SELECT j.jadwal_id,j.kelas_id,j.mapel_id,j.tahun_ajaran_id,CONCAT(k.nama_kelas," · Kelas ",t.nama_tingkat," · ",m.nama_mapel," · ",j.hari," ",TIME_FORMAT(j.jam_mulai,"%H:%i")) AS label FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id JOIN tingkat_kelas t ON t.tingkat_kelas_id=k.tingkat_kelas_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE k.wali_kelas_id=? ORDER BY FIELD(j.hari,"Senin","Selasa","Rabu","Kamis","Jumat"),j.jam_mulai', 'i', [(int)$_SESSION['account_id']])
-    : db_all('SELECT j.jadwal_id,j.kelas_id,j.mapel_id,j.tahun_ajaran_id,CONCAT(k.nama_kelas," · Kelas ",t.nama_tingkat," · ",m.nama_mapel," · ",j.hari," ",TIME_FORMAT(j.jam_mulai,"%H:%i")) AS label FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id JOIN tingkat_kelas t ON t.tingkat_kelas_id=k.tingkat_kelas_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE j.guru_id=? ORDER BY FIELD(j.hari,"Senin","Selasa","Rabu","Kamis","Jumat"),j.jam_mulai', 'i', [(int)$_SESSION['account_id']]);
+    ? db_all('SELECT j.jadwal_id,j.kelas_id,j.mapel_id,j.tahun_ajaran_id,CONCAT(k.nama_kelas," · Kelas ",t.nama_tingkat," · ",m.nama_mapel," · ",j.hari," ",TIME_FORMAT(j.jam_mulai,"%H:%i")) AS label FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id JOIN tingkat_kelas t ON t.tingkat_kelas_id=k.tingkat_kelas_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE k.wali_kelas_id=? AND j.tahun_ajaran_id=? ORDER BY FIELD(j.hari,"Senin","Selasa","Rabu","Kamis","Jumat"),j.jam_mulai', 'ii', [(int)$_SESSION['account_id'], (int)$activeAcademicYear['tahun_ajaran_id']])
+    : (has_role('Guru Piket')
+        ? db_all('SELECT j.jadwal_id,j.kelas_id,j.mapel_id,j.tahun_ajaran_id,CONCAT(k.nama_kelas," · Kelas ",t.nama_tingkat," · ",m.nama_mapel," · ",j.hari," ",TIME_FORMAT(j.jam_mulai,"%H:%i")) AS label FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id JOIN tingkat_kelas t ON t.tingkat_kelas_id=k.tingkat_kelas_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE j.tahun_ajaran_id=? ORDER BY k.nama_kelas,FIELD(j.hari,"Senin","Selasa","Rabu","Kamis","Jumat"),j.jam_mulai', 'i', [(int)$activeAcademicYear['tahun_ajaran_id']])
+        : db_all('SELECT j.jadwal_id,j.kelas_id,j.mapel_id,j.tahun_ajaran_id,CONCAT(k.nama_kelas," · Kelas ",t.nama_tingkat," · ",m.nama_mapel," · ",j.hari," ",TIME_FORMAT(j.jam_mulai,"%H:%i")) AS label FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id JOIN tingkat_kelas t ON t.tingkat_kelas_id=k.tingkat_kelas_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE j.guru_id=? AND j.tahun_ajaran_id=? ORDER BY FIELD(j.hari,"Senin","Selasa","Rabu","Kamis","Jumat"),j.jam_mulai', 'ii', [(int)$_SESSION['account_id'], (int)$activeAcademicYear['tahun_ajaran_id']]));
 $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.hari,TIME_FORMAT(j.jam_mulai,"%H:%i") AS mulai,TIME_FORMAT(j.jam_selesai,"%H:%i") AS selesai,CONCAT(k.nama_kelas," · Kelas ",t.nama_tingkat) AS nama_kelas,m.nama_mapel,g.nama_guru FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id JOIN tingkat_kelas t ON t.tingkat_kelas_id=k.tingkat_kelas_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id JOIN guru g ON g.guru_id=j.guru_id ORDER BY k.nama_kelas,FIELD(j.hari,"Senin","Selasa","Rabu","Kamis","Jumat"),j.jam_mulai');
 
 ?><!DOCTYPE html>
@@ -1134,18 +1222,15 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
             <?php if (count($switchableRoles) > 1): ?>
                 <div class="role-switcher">
                     <span class="role-switcher-label">Ganti akun/peran</span>
-                    <div class="role-switcher-options">
-                        <?php foreach ($switchableRoles as $switchableRole): ?>
-                            <?php if ($switchableRole === $role) continue; ?>
-                            <form method="post">
-                                <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
-                                <input type="hidden" name="action" value="switch_role">
-                                <input type="hidden" name="active_role" value="<?= h($switchableRole) ?>">
-                                <button class="role-switcher-button" type="submit">Beralih ke <?= h($roleLabels[$switchableRole] ?? $switchableRole) ?> <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></button>
-                            </form>
-                        <?php endforeach; ?>
-                    </div>
-                    <small class="role-switcher-help">Guru mapel melihat kelas sesuai jadwal; wali kelas melihat siswa di kelas yang ditugaskan.</small>
+                    <form method="post" class="role-switcher-form">
+                        <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+                        <input type="hidden" name="action" value="switch_role">
+                        <select id="activeRoleSelect" name="active_role" aria-label="Pilih peran" onchange="this.form.requestSubmit()">
+                            <?php foreach ($switchableRoles as $switchableRole): ?>
+                                <option value="<?= h($switchableRole) ?>" <?= $switchableRole === $role ? 'selected' : '' ?>><?= h($roleLabels[$switchableRole] ?? $switchableRole) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </form>
                 </div>
             <?php endif; ?>
             <div class="sidebar-section-title">MENU UTAMA</div>
@@ -1179,7 +1264,7 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                 'lessons' => $classId ? db_all('SELECT hari,TIME_FORMAT(jam_mulai,"%H:%i") AS mulai,TIME_FORMAT(jam_selesai,"%H:%i") AS selesai,nama_mapel,nama_guru FROM jadwal_pelajaran j JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id JOIN guru g ON g.guru_id=j.guru_id WHERE kelas_id=? AND tahun_ajaran_id=? ORDER BY FIELD(hari,"Senin","Selasa","Rabu","Kamis","Jumat"),jam_mulai', 'ii', [$classId, $activeAcademicYear['tahun_ajaran_id']]) : [],
                 'grades' => db_all('SELECT m.nama_mapel,n.nilai_tugas,n.nilai_uts,n.nilai_uas FROM nilai_siswa n JOIN mata_pelajaran m ON m.mapel_id=n.mapel_id WHERE n.siswa_id=? ORDER BY m.nama_mapel', 'i', [$studentId]),
                 'attendance' => db_all('SELECT status,COUNT(*) AS jumlah FROM presensi_siswa WHERE siswa_id=? GROUP BY status', 'i', [$studentId]),
-                'attendance_rows' => db_all('SELECT p.tanggal,p.status,m.nama_mapel FROM presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE p.siswa_id=? ORDER BY p.tanggal DESC', 'i', [$studentId]),
+                'attendance_rows' => db_all('SELECT p.tanggal,p.status,COALESCE(m.nama_mapel,"Piket harian") AS nama_mapel FROM presensi_siswa p LEFT JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id LEFT JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE p.siswa_id=? ORDER BY p.tanggal DESC', 'i', [$studentId]),
                 'violations' => db_all('SELECT tanggal,nama_pelanggaran,poin FROM pelanggaran_siswa WHERE siswa_id=? ORDER BY tanggal DESC', 'i', [$studentId]),
                 'achievements' => db_all('SELECT nama_prestasi,tingkat,tanggal FROM prestasi_murid WHERE siswa_id=? ORDER BY tanggal DESC', 'i', [$studentId]),
                 'duty' => db_all('SELECT hari FROM jadwal_piket_murid WHERE siswa_id=? ORDER BY FIELD(hari,"Senin","Selasa","Rabu","Kamis","Jumat")', 'i', [$studentId]),
@@ -1235,7 +1320,7 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                 ];
                 if (has_role('Guru Mapel')) {
                     $metrics[0] = ['Jadwal mengajar', 'SELECT COUNT(*) AS n FROM jadwal_pelajaran WHERE guru_id=' . $teacherId];
-                    $metrics[1] = ['Presensi hari ini', 'SELECT COUNT(*) AS n FROM presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id WHERE j.guru_id=' . $teacherId . ' AND p.tanggal=CURDATE()'];
+                    $metrics[1] = ['Presensi hari ini', 'SELECT COUNT(*) AS n FROM presensi_siswa p WHERE p.tanggal=CURDATE() AND EXISTS (SELECT 1 FROM jadwal_pelajaran j WHERE j.guru_id=' . $teacherId . ' AND j.kelas_id=p.kelas_id AND j.tahun_ajaran_id=' . (int)$activeAcademicYear['tahun_ajaran_id'] . ')'];
                 } elseif (has_role('Guru Piket')) {
                     $metrics[0] = ['Catatan pelanggaran', 'SELECT COUNT(*) AS n FROM pelanggaran_siswa WHERE guru_piket_id=' . $teacherId];
                     $metrics[1] = ['Poin tercatat', 'SELECT COALESCE(SUM(poin),0) AS n FROM pelanggaran_siswa WHERE guru_piket_id=' . $teacherId];
@@ -1254,7 +1339,7 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
             <?php elseif ($module === 'nilai_saya'): ?>
                 <section class="panel"><div class="panel-heading"><h2>Rekap Nilai</h2></div><?php render_table(['Mata pelajaran','Tugas','UTS','UAS'], array_map(static function ($r) { return [$r['nama_mapel'],$r['nilai_tugas'],$r['nilai_uts'],$r['nilai_uas']]; }, $studentPortalData['grades'])); ?></section>
             <?php elseif ($module === 'presensi_saya'): ?>
-                <section class="panel"><div class="panel-heading"><h2>Riwayat Presensi</h2></div><?php render_table(['Tanggal','Mata pelajaran','Status'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_mapel'],$r['status']]; }, $studentPortalData['attendance_rows'])); ?></section>
+                <section class="panel"><div class="panel-heading"><h2>Riwayat Presensi</h2></div><?php render_table(['Tanggal','Keterangan','Status'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_mapel'],$r['status']]; }, $studentPortalData['attendance_rows'])); ?></section>
             <?php elseif ($module === 'pengumuman_saya'): ?>
                 <section class="panel"><div class="panel-heading"><h2>Pengumuman Sekolah</h2></div><?php foreach ($studentPortalData['announcements'] as $item): ?><article class="announcement"><small><?= h($item['tanggal']) ?></small><b><?= h($item['judul']) ?></b><p><?= h($item['isi_pengumuman']) ?></p></article><?php endforeach; ?><?php if (!$studentPortalData['announcements']): ?><div class="empty-state">Belum ada pengumuman sekolah.</div><?php endif; ?></section>
             <?php elseif ($module === 'piket_saya'): ?>
@@ -1279,7 +1364,7 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
             <section class="panel"><div class="panel-heading"><h2>Daftar Jenis Pelanggaran</h2></div><?php render_table(['Nama pelanggaran','Poin BK'], array_map(static function ($r) { return [$r['nama_pelanggaran'],$r['poin']]; }, $violationTypes), $violationTypeActions); ?></section>
         <?php elseif ($module === 'guru'): ?>
             <?php
-            $rows = db_all('SELECT guru_id,nip,nama_guru,username,peran,email,no_hp FROM guru ORDER BY nama_guru');
+            $rows = db_all('SELECT g.guru_id,g.nip,g.nama_guru,g.username,g.peran,g.email,g.no_hp,EXISTS(SELECT 1 FROM jadwal_piket_guru p WHERE p.guru_id=g.guru_id) AS is_guru_piket,EXISTS(SELECT 1 FROM kelas k WHERE k.wali_kelas_id=g.guru_id) AS is_wali_kelas FROM guru g ORDER BY g.nama_guru');
             $editTeacherId = (int)($_GET['edit_guru'] ?? 0);
             $editTeacherRows = $editTeacherId ? db_all('SELECT guru_id,nip,nama_guru,username,peran,email,no_hp FROM guru WHERE guru_id=?', 'i', [$editTeacherId]) : [];
             $editTeacher = $editTeacherRows[0] ?? null;
@@ -1287,11 +1372,12 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
             foreach ($rows as $teacherRow) {
                 $teacherActions[] = '<div class="action-buttons"><a class="btn-action-edit" data-confirm="Buka data untuk mengedit guru ini?" href="app.php?module=guru&amp;edit_guru=' . (int)$teacherRow['guru_id'] . '"><i class="fa-solid fa-pen"></i> Edit</a><form method="post" data-confirm="Yakin ingin menghapus guru ini?"><input type="hidden" name="csrf" value="' . h($_SESSION['csrf']) . '"><input type="hidden" name="action" value="delete_teacher"><input type="hidden" name="guru_id" value="' . (int)$teacherRow['guru_id'] . '"><button class="btn-action-delete" type="submit" aria-label="Hapus guru"><i class="fa-solid fa-trash"></i></button></form></div>';
             }
-            $teacherRoleCounts = ['Guru' => 0, 'Wali Kelas' => 0];
+            $teacherRoleCounts = ['Guru Mapel' => 0, 'Guru Piket' => 0, 'Wali Kelas' => 0];
             foreach ($rows as $teacherRow) {
                 $teacherRoles = explode(',', (string)$teacherRow['peran']);
-                if (array_intersect(['Guru Mapel', 'Guru Piket'], $teacherRoles)) $teacherRoleCounts['Guru']++;
-                if (in_array('Wali Kelas', $teacherRoles, true)) $teacherRoleCounts['Wali Kelas']++;
+                if (in_array('Guru Mapel', $teacherRoles, true)) $teacherRoleCounts['Guru Mapel']++;
+                if ((int)$teacherRow['is_guru_piket'] === 1) $teacherRoleCounts['Guru Piket']++;
+                if ((int)$teacherRow['is_wali_kelas'] === 1) $teacherRoleCounts['Wali Kelas']++;
             }
             ?>
             <section class="stat-grid module-stats">
@@ -1311,7 +1397,9 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                     <label class="field"><span><?= $editTeacher ? 'Password baru (opsional)' : 'Password awal' ?></span><input name="password" type="password" minlength="10" <?= $editTeacher ? '' : 'required' ?>></label>
                     <label class="field"><span>Email (opsional)</span><input name="email" type="email" value="<?= h($editTeacher['email'] ?? '') ?>"></label>
                     <label class="field"><span>Nomor HP (opsional)</span><input name="no_hp" value="<?= h($editTeacher['no_hp'] ?? '') ?>"></label>
-                    <small class="form-note">Akun yang dibuat otomatis mendapat peran Guru Mapel. Penugasan Wali Kelas dilakukan melalui data kelas.</small>
+                    <fieldset class="role-options"><legend>Peran guru <small>Guru Piket mengikuti Jadwal Piket; Wali Kelas mengikuti penugasan di menu Kelas</small></legend><div class="role-options-list">
+                        <label class="role-option"><input type="checkbox" name="peran[]" value="Guru Mapel" <?= (!$editTeacher || in_array('Guru Mapel', explode(',', (string)$editTeacher['peran']), true)) ? 'checked' : '' ?>><span>Guru Mapel</span></label>
+                    </div></fieldset>
                     <button class="button primary" type="submit"><?= $editTeacher ? 'Simpan perubahan' : 'Simpan akun' ?></button>
                     <?php if ($editTeacher): ?><a class="button outline cancel-button" href="app.php?module=guru"><i class="fa-solid fa-xmark" aria-hidden="true"></i> Batal edit</a><?php endif; ?>
                 </form>
@@ -1320,8 +1408,9 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                 <?php render_table(['NIP','Nama','Username','Peran','Email','No. HP'], array_map(static function ($r) {
                     $roles = explode(',', (string)$r['peran']);
                     $labels = [];
-                    if (array_intersect(['Guru Mapel', 'Guru Piket'], $roles)) $labels[] = 'Guru';
-                    if (in_array('Wali Kelas', $roles, true)) $labels[] = 'Wali Kelas';
+                    if (in_array('Guru Mapel', $roles, true)) $labels[] = 'Guru Mapel';
+                    if ((int)$r['is_guru_piket'] === 1) $labels[] = 'Guru Piket';
+                    if ((int)$r['is_wali_kelas'] === 1) $labels[] = 'Wali Kelas';
                     return [$r['nip'],$r['nama_guru'],$r['username'],implode(', ', $labels),$r['email'] ?: '—',$r['no_hp'] ?: '—'];
                 }, $rows), $teacherActions); ?>
             </section>
@@ -1373,10 +1462,6 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                 $classRows = db_all('SELECT k.kelas_id,k.nama_kelas,t.nama_tingkat AS tingkat,k.jurusan FROM kelas k JOIN tingkat_kelas t ON t.tingkat_kelas_id=k.tingkat_kelas_id WHERE k.wali_kelas_id=?', 'i', [$teacherId]);
                 $classId = (int)($classRows[0]['kelas_id'] ?? 0);
                 $rows = $classId ? db_all('SELECT k.nama_kelas,s.nisn,s.nama_siswa,s.jenis_kelamin FROM siswa s JOIN kelas k ON k.kelas_id=s.kelas_id WHERE k.wali_kelas_id=? ORDER BY k.nama_kelas,s.nama_siswa', 'i', [$teacherId]) : [];
-                $classAttendance = $classId ? db_all('SELECT p.status,COUNT(*) AS jumlah FROM presensi_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id JOIN kelas k ON k.kelas_id=s.kelas_id WHERE k.wali_kelas_id=? GROUP BY p.status', 'i', [$teacherId]) : [];
-                $classGrades = $classId ? db_all('SELECT COUNT(*) AS jumlah,ROUND(AVG((n.nilai_tugas+n.nilai_uts+n.nilai_uas)/3),2) AS rata FROM nilai_siswa n JOIN siswa s ON s.siswa_id=n.siswa_id JOIN kelas k ON k.kelas_id=s.kelas_id WHERE k.wali_kelas_id=?', 'i', [$teacherId]) : [];
-                $classViolations = $classId ? db_all('SELECT COALESCE(SUM(p.poin),0) AS jumlah FROM pelanggaran_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id JOIN kelas k ON k.kelas_id=s.kelas_id WHERE k.wali_kelas_id=?', 'i', [$teacherId]) : [];
-                $classAchievements = $classId ? db_all('SELECT COUNT(*) AS jumlah FROM prestasi_murid p JOIN siswa s ON s.siswa_id=p.siswa_id JOIN kelas k ON k.kelas_id=s.kelas_id WHERE k.wali_kelas_id=?', 'i', [$teacherId]) : [];
             } else {
                 $classRows = db_all('SELECT k.kelas_id,k.nama_kelas,t.nama_tingkat AS tingkat,k.jurusan,k.wali_kelas_id,COALESCE(g.nama_guru,"Belum ditentukan") AS wali FROM kelas k JOIN tingkat_kelas t ON t.tingkat_kelas_id=k.tingkat_kelas_id LEFT JOIN guru g ON g.guru_id=k.wali_kelas_id ORDER BY t.urutan,k.nama_kelas');
             }
@@ -1400,7 +1485,6 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                     <?php if (!$gradeLevels): ?><p class="form-note">Belum ada tingkat kelas. Tambahkan terlebih dahulu di <a href="app.php?module=tingkat">menu Tingkat Kelas</a>.</p><?php else: ?><p class="form-note">Pilih tingkat kelas untuk membuat rombongan belajar. Rombongan yang disimpan akan tersedia saat mendaftarkan siswa dan membuat jadwal.</p><?php endif; ?>
                 </section>
             <?php endif; ?>
-            <?php if (has_role('Wali Kelas') && $classId): ?><section class="stat-grid"><article class="stat-card"><span>Siswa di kelas</span><strong><?= count($rows) ?></strong><small>Data siswa aktif di kelas</small></article><article class="stat-card"><span>Presensi tercatat</span><strong><?= array_sum(array_map(static function ($r) { return (int)$r['jumlah']; }, $classAttendance)) ?></strong><small>Seluruh status presensi</small></article><article class="stat-card"><span>Rata-rata nilai</span><strong><?= h($classGrades[0]['rata'] ?? '—') ?></strong><small><?= (int)($classGrades[0]['jumlah'] ?? 0) ?> rekap nilai</small></article><article class="stat-card"><span>Poin BK / Prestasi</span><strong><?= (int)($classViolations[0]['jumlah'] ?? 0) ?> / <?= (int)($classAchievements[0]['jumlah'] ?? 0) ?></strong><small>Total poin BK / jumlah prestasi</small></article></section><?php endif; ?>
             <section class="panel"><div class="panel-heading"><div><span class="eyebrow">DATA AKADEMIK</span><h2><?= has_role('Wali Kelas') ? (count($classRows) === 1 ? h($classRows[0]['nama_kelas']) : (count($classRows) > 1 ? 'Siswa di kelas yang saya walikan' : 'Kelas belum ditetapkan')) : 'Daftar Kelas' ?></h2></div></div>
                 <?php
                 if (has_role('Wali Kelas')) {
@@ -1552,7 +1636,12 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                 $homeroomDuties = [];
             }
             ?>
-            <?php if ($role === 'Admin Utama'): ?><section class="panel"><div class="panel-heading"><h2><?= $editTeacherDuty ? 'Edit Jadwal Piket Guru' : 'Tambah Jadwal Piket Guru' ?></h2></div><form method="post" class="form-grid"><?php if ($editTeacherDuty): ?><input type="hidden" name="piket_guru_id" value="<?= (int)$editTeacherDuty['piket_guru_id'] ?>"><?php endif; ?><input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>"><input type="hidden" name="action" value="save_teacher_duty"><?php select_field('Guru','guru_id',options($dutyTeachers,'guru_id','nama_guru','Pilih guru',$editTeacherDuty['guru_id'] ?? null)); select_field('Hari','hari','<option value="">Pilih hari</option>'.implode('', array_map(static function ($day) use ($editTeacherDuty) { return '<option value="'.h($day).'"'.(($editTeacherDuty['hari'] ?? '') === $day ? ' selected' : '').'>'.h($day).'</option>'; }, ['Senin','Selasa','Rabu','Kamis','Jumat']))); field('Lokasi piket','lokasi_piket','text','value="'.h($editTeacherDuty['lokasi_piket'] ?? '').'"',false); ?><button class="button primary" type="submit"><?= $editTeacherDuty ? 'Simpan perubahan' : 'Simpan piket guru' ?></button><?php if ($editTeacherDuty): ?><a class="button outline cancel-button" href="app.php?module=piket"><i class="fa-solid fa-xmark" aria-hidden="true"></i> Batal edit</a><?php endif; ?></form></section><?php endif; ?>
+            <?php if ($role === 'Admin Utama'): ?>
+                <section class="panel">
+                    <div class="panel-heading"><h2><?= $editTeacherDuty ? 'Edit Jadwal Piket Guru' : 'Tambah Jadwal Piket Guru' ?></h2></div>
+                    <form method="post" class="form-grid"><?php if ($editTeacherDuty): ?><input type="hidden" name="piket_guru_id" value="<?= (int)$editTeacherDuty['piket_guru_id'] ?>"><?php endif; ?><input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>"><input type="hidden" name="action" value="save_teacher_duty"><?php select_field('Guru','guru_id',options($dutyTeachers,'guru_id','nama_guru','Pilih guru',$editTeacherDuty['guru_id'] ?? null)); select_field('Hari','hari','<option value="">Pilih hari</option>'.implode('', array_map(static function ($day) use ($editTeacherDuty) { return '<option value="'.h($day).'"'.(($editTeacherDuty['hari'] ?? '') === $day ? ' selected' : '').'>'.h($day).'</option>'; }, ['Senin','Selasa','Rabu','Kamis','Jumat']))); field('Lokasi piket','lokasi_piket','text','value="'.h($editTeacherDuty['lokasi_piket'] ?? '').'"',false); ?><button class="button primary" type="submit"><?= $editTeacherDuty ? 'Simpan perubahan' : 'Simpan piket guru' ?></button><?php if ($editTeacherDuty): ?><a class="button outline cancel-button" href="app.php?module=piket"><i class="fa-solid fa-xmark" aria-hidden="true"></i> Batal edit</a><?php endif; ?></form>
+                </section>
+            <?php endif; ?>
             <?php if (has_role('Wali Kelas')): ?>
                 <section class="panel"><div class="panel-heading"><h2>Jadwal Piket Guru Saya</h2></div><?php render_table(['Guru','Hari','Lokasi'], array_map(static function ($r) { return [$r['nama_guru'],$r['hari'],$r['lokasi_piket'] ?: '—']; }, $teacherDuties)); ?></section>
                 <section class="panel"><div class="panel-heading"><h2><?= $editClassDuty ? 'Edit Jadwal Piket Kelas' : 'Atur Jadwal Piket Kelas' ?></h2></div><?php if ($guardianStudents): ?><form method="post" class="form-grid"><?php if ($editClassDuty): ?><input type="hidden" name="piket_murid_id" value="<?= (int)$editClassDuty['piket_murid_id'] ?>"><?php endif; ?><input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>"><input type="hidden" name="action" value="save_class_duty"><?php select_field('Siswa','siswa_id',options($guardianStudents,'siswa_id','nama_siswa','Pilih siswa',$editClassDuty['siswa_id'] ?? null)); select_field('Hari piket','hari','<option value="">Pilih hari</option>'.implode('', array_map(static function ($day) use ($editClassDuty) { return '<option value="'.h($day).'"'.(($editClassDuty['hari'] ?? '') === $day ? ' selected' : '').'>'.h($day).'</option>'; }, ['Senin','Selasa','Rabu','Kamis','Jumat']))); ?><button class="button primary" type="submit"><?= $editClassDuty ? 'Simpan perubahan' : 'Simpan piket kelas' ?></button><?php if ($editClassDuty): ?><a class="button outline cancel-button" href="app.php?module=piket"><i class="fa-solid fa-xmark" aria-hidden="true"></i> Batal edit</a><?php endif; ?></form><?php else: ?><div class="empty-state">Belum ada siswa di kelas yang Anda walikan.</div><?php endif; ?></section>
@@ -1621,23 +1710,64 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
             </div>
         <?php elseif ($module === 'presensi'): ?>
             <?php
-            $editAttendanceId = (has_role('Guru Mapel') || has_role('Wali Kelas')) ? (int)($_GET['edit_presensi'] ?? 0) : 0;
-            $editAttendanceRows = [];
-            if ($editAttendanceId) {
-                $editAttendanceRows = has_role('Wali Kelas')
-                    ? db_all('SELECT p.presensi_id,p.jadwal_id,p.siswa_id,p.tanggal,p.status FROM presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id JOIN kelas k ON k.kelas_id=j.kelas_id WHERE p.presensi_id=? AND k.wali_kelas_id=?', 'ii', [$editAttendanceId, $teacherId])
-                    : db_all('SELECT p.presensi_id,p.jadwal_id,p.siswa_id,p.tanggal,p.status FROM presensi_siswa p JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id WHERE p.presensi_id=? AND j.guru_id=?', 'ii', [$editAttendanceId, $teacherId]);
+            $today = new DateTimeImmutable('now', new DateTimeZone('Asia/Jakarta'));
+            $todayDate = $today->format('Y-m-d');
+            if (has_role('Wali Kelas')) {
+                $rows = db_all(
+                    'SELECT p.presensi_id,p.tanggal,s.nama_siswa,COALESCE(m.nama_mapel,"Piket harian") AS nama_mapel,p.status,p.status_persetujuan,p.sumber_input FROM presensi_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id JOIN kelas k ON k.kelas_id=p.kelas_id LEFT JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id LEFT JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE k.wali_kelas_id=? AND p.status IN ("Izin","Sakit","Alpha") AND (p.status_persetujuan="Menunggu" OR p.tanggal=?) ORDER BY p.status_persetujuan="Menunggu" DESC,p.tanggal DESC,s.nama_siswa LIMIT 100',
+                    'is',
+                    [$teacherId, $todayDate]
+                );
+            } elseif (has_role('Guru Piket')) {
+                $rows = db_all(
+                    'SELECT p.presensi_id,p.tanggal,s.nama_siswa,COALESCE(m.nama_mapel,"Piket harian") AS nama_mapel,p.status,p.status_persetujuan,p.sumber_input FROM presensi_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id LEFT JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id LEFT JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE p.diinput_oleh=? AND p.sumber_input="Guru Piket" ORDER BY p.tanggal DESC,s.nama_siswa LIMIT 100',
+                    'i',
+                    [$teacherId]
+                );
+            } else {
+                $rows = db_all(
+                    'SELECT DISTINCT p.presensi_id,p.tanggal,s.nama_siswa,COALESCE(m.nama_mapel,"Piket harian") AS nama_mapel,p.status FROM presensi_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id LEFT JOIN jadwal_pelajaran report_j ON report_j.jadwal_id=p.jadwal_id LEFT JOIN mata_pelajaran m ON m.mapel_id=report_j.mapel_id WHERE p.tanggal=? AND p.status<>"Hadir" AND p.status_persetujuan="Disetujui" AND EXISTS (SELECT 1 FROM jadwal_pelajaran own_j WHERE own_j.guru_id=? AND own_j.kelas_id=p.kelas_id AND own_j.tahun_ajaran_id=?) ORDER BY s.nama_siswa LIMIT 100',
+                    'sii',
+                    [$todayDate, $teacherId, (int)$activeAcademicYear['tahun_ajaran_id']]
+                );
             }
-            $editAttendance = $editAttendanceRows[0] ?? null;
-            $rows = has_role('Wali Kelas')
-                ? db_all('SELECT p.presensi_id,p.jadwal_id,p.siswa_id,p.tanggal,s.nama_siswa,m.nama_mapel,p.status FROM presensi_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id JOIN kelas k ON k.kelas_id=j.kelas_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE k.wali_kelas_id=? ORDER BY p.tanggal DESC LIMIT 100', 'i', [$teacherId])
-                : db_all('SELECT p.presensi_id,p.jadwal_id,p.siswa_id,p.tanggal,s.nama_siswa,m.nama_mapel,p.status FROM presensi_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id JOIN jadwal_pelajaran j ON j.jadwal_id=p.jadwal_id JOIN mata_pelajaran m ON m.mapel_id=j.mapel_id WHERE j.guru_id=? ORDER BY p.tanggal DESC LIMIT 100', 'i', [$teacherId]);
             $attendanceActions = [];
             foreach ($rows as $attendanceRow) {
-                $attendanceActions[] = '<div class="action-buttons"><a class="btn-action-edit" data-confirm="Buka presensi ini untuk diedit?" href="app.php?module=presensi&amp;edit_presensi=' . (int)$attendanceRow['presensi_id'] . '"><i class="fa-solid fa-pen"></i> Edit</a><form method="post" data-confirm="Yakin ingin menghapus data presensi ini?"><input type="hidden" name="csrf" value="' . h($_SESSION['csrf']) . '"><input type="hidden" name="action" value="delete_attendance"><input type="hidden" name="presensi_id" value="' . (int)$attendanceRow['presensi_id'] . '"><button class="btn-action-delete" type="submit" aria-label="Hapus presensi"><i class="fa-solid fa-trash"></i></button></form></div>';
+                $attendanceActions[] = has_role('Wali Kelas') && $attendanceRow['status_persetujuan'] === 'Menunggu'
+                    ? '<form method="post" data-confirm="Setujui absensi siswa ini?"><input type="hidden" name="csrf" value="' . h($_SESSION['csrf']) . '"><input type="hidden" name="action" value="approve_attendance"><input type="hidden" name="presensi_id" value="' . (int)$attendanceRow['presensi_id'] . '"><button class="button primary" type="submit">Setujui</button></form>'
+                    : '';
             }
             ?>
-            <section class="panel"><div class="panel-heading"><h2><?= $editAttendance ? 'Edit Presensi Harian' : 'Input Presensi Harian' ?></h2></div><form method="post" class="form-grid"><?php if ($editAttendance): ?><input type="hidden" name="presensi_id" value="<?= (int)$editAttendance['presensi_id'] ?>"><?php endif; ?><input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>"><input type="hidden" name="action" value="save_attendance"><?php select_field(has_role('Wali Kelas') ? 'Jadwal di kelas yang saya walikan' : 'Jadwal mengajar','jadwal_id',options($lessons,'jadwal_id','label','Pilih jadwal',$editAttendance['jadwal_id'] ?? null)); select_field(has_role('Wali Kelas') ? 'Siswa di kelas yang saya walikan' : 'Siswa di kelas yang diajar','siswa_id',options($teacherStudents,'siswa_id','nama_siswa','Pilih siswa',$editAttendance['siswa_id'] ?? null)); field('Tanggal','tanggal','date','value="'.h($editAttendance['tanggal'] ?? date('Y-m-d')).'"'); select_field('Status','status','<option value="">Pilih status</option>'.implode('', array_map(static function ($status) use ($editAttendance) { return '<option value="'.h($status).'"'.(($editAttendance['status'] ?? '') === $status ? ' selected' : '').'>'.h($status).'</option>'; }, ['Hadir','Izin','Sakit','Alpha']))); ?><button class="button primary" type="submit"><?= $editAttendance ? 'Simpan perubahan' : 'Simpan presensi' ?></button><?php if ($editAttendance): ?><a class="button outline cancel-button" href="app.php?module=presensi">Batal edit</a><?php endif; ?></form><p class="form-hint"><?= has_role('Wali Kelas') ? 'Daftar jadwal dan siswa dibatasi pada kelas yang Anda walikan.' : 'Daftar siswa divalidasi terhadap kelas pada jadwal mengajar yang dipilih.' ?></p></section><section class="panel"><div class="panel-heading"><h2>Riwayat Presensi</h2></div><?php render_table(['Tanggal','Siswa','Mata pelajaran','Status'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status']]; }, $rows), $attendanceActions); ?></section>
+            <?php if (!has_role('Guru Mapel')): ?>
+                <?php
+                $isHomeroomAttendance = has_role('Wali Kelas');
+                $attendanceStudentOptions = '';
+                if (!$isHomeroomAttendance) {
+                    foreach ($teacherStudents as $student) {
+                        $attendanceStudentOptions .= '<option value="' . (int)$student['siswa_id'] . '" data-class-id="' . (int)$student['kelas_id'] . '">' . h($student['nama_siswa']) . '</option>';
+                    }
+                }
+                ?>
+                <section class="panel">
+                    <div class="panel-heading"><h2><?= $isHomeroomAttendance ? 'Input Absensi Siswa' : 'Input Piket Siswa Tidak Hadir' ?></h2></div>
+                    <form method="post" class="form-grid">
+                        <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+                        <input type="hidden" name="action" value="save_attendance">
+                        <?php if ($isHomeroomAttendance): ?>
+                            <?php select_field('Jadwal di kelas yang saya walikan','jadwal_id',options($lessons,'jadwal_id','label','Pilih jadwal')); ?>
+                            <?php select_field('Siswa di kelas yang saya walikan','siswa_id',options($teacherStudents,'siswa_id','nama_siswa','Pilih siswa')); ?>
+                        <?php else: ?>
+                            <?php select_field('Kelas','kelas_id',options($classes,'kelas_id','label','Pilih kelas'),'id="attendance-class"'); ?>
+                            <?php select_field('Siswa','siswa_id','<option value="">Pilih siswa</option>'.$attendanceStudentOptions,'id="attendance-student"'); ?>
+                        <?php endif; ?>
+                        <?php field('Tanggal','tanggal','date','value="'.h($todayDate).'" max="'.h($todayDate).'"'); ?>
+                        <?php select_field('Status ketidakhadiran','status','<option value="">Pilih status</option><option value="Izin">Izin</option><option value="Sakit">Sakit</option><option value="Alpha">Alpha</option>'); ?>
+                        <button class="button primary" type="submit"><?= $isHomeroomAttendance ? 'Simpan dan setujui' : 'Kirim untuk persetujuan' ?></button>
+                    </form>
+                    <p class="form-hint"><?= $isHomeroomAttendance ? 'Absensi yang dicatat wali kelas langsung disetujui. Daftar siswa dan jadwal hanya dari kelas yang Anda walikan.' : 'Pengajuan hanya untuk tanggal hari ini dan baru terlihat oleh guru mapel setelah disetujui wali kelas.' ?></p>
+                </section>
+            <?php endif; ?>
+            <section class="panel"><div class="panel-heading"><h2><?= has_role('Guru Mapel') ? 'Siswa Tidak Hadir Hari Ini' : (has_role('Wali Kelas') ? 'Absensi Hari Ini & Menunggu Persetujuan' : 'Pengajuan Absensi Saya') ?></h2></div><?php if (has_role('Guru Mapel')): ?><?php render_table(['Tanggal','Siswa','Mata pelajaran','Status'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status']]; }, $rows)); ?><?php elseif (has_role('Wali Kelas')): ?><?php render_table(['Tanggal','Siswa','Keterangan','Status','Persetujuan','Sumber'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status'],$r['status_persetujuan'],$r['sumber_input']]; }, $rows), $attendanceActions); ?><?php else: ?><?php render_table(['Tanggal','Siswa','Keterangan','Status','Persetujuan'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status'],$r['status_persetujuan']]; }, $rows)); ?><?php endif; ?></section>
         <?php elseif ($module === 'nilai'): ?>
             <?php
             $editGradeId = (has_role('Guru Mapel') || has_role('Wali Kelas')) ? (int)($_GET['edit_nilai'] ?? 0) : 0;
@@ -2190,6 +2320,29 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
             updateLessonSubjects();
         });
         updateLessonSubjects();
+    }
+    const attendanceClass = document.getElementById('attendance-class');
+    const attendanceStudent = document.getElementById('attendance-student');
+    if (attendanceClass && attendanceStudent) {
+        const studentPlaceholder = attendanceStudent.options[0];
+        const updateAttendanceStudents = (resetStudent = false) => {
+            if (resetStudent) attendanceStudent.value = '';
+            const classId = attendanceClass.value;
+            let availableCount = 0;
+            Array.from(attendanceStudent.options).slice(1).forEach((option) => {
+                const available = classId !== '' && option.dataset.classId === classId;
+                option.hidden = !available;
+                option.disabled = !available;
+                if (available) availableCount += 1;
+            });
+            studentPlaceholder.textContent = !classId
+                ? 'Pilih kelas terlebih dahulu'
+                : (availableCount ? 'Pilih siswa' : 'Belum ada siswa di kelas ini');
+            studentPlaceholder.disabled = Boolean(classId) && !availableCount;
+            attendanceStudent.disabled = !classId || !availableCount;
+        };
+        attendanceClass.addEventListener('change', () => updateAttendanceStudents(true));
+        updateAttendanceStudents();
     }
     const styledSelects = [];
     let styledSelectSequence = 0;

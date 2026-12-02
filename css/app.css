@@ -1875,42 +1875,33 @@ select:not([multiple]):not([size]) optgroup {
     background: #fff;
 }
 
-.role-switcher-options {
+.role-switcher-form {
     display: grid;
     gap: 6px;
+    margin: 0;
 }
 
-.role-switcher-options form {
-    margin: 0;
+.role-switcher-form select {
+    width: 100%;
+    min-height: 36px;
+    padding: 0 9px;
+    border: 1px solid #d9c8e7;
+    border-radius: 9px;
+    color: var(--text-primary);
+    background: #fff;
+    font: inherit;
+    font-size: 11px;
+}
+
+.role-switcher-form select:focus-visible {
+    outline: 2px solid #a36ac7;
+    outline-offset: 2px;
 }
 
 .role-switcher-label {
     color: var(--text-secondary);
     font-size: 11px;
     font-weight: 750;
-}
-
-.role-switcher-button {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    width: 100%;
-    min-height: 34px;
-    padding: 0 10px;
-    border-radius: 9px;
-    color: #fff;
-    background: linear-gradient(120deg, #a36ac7, #75409e);
-    font-size: 11px;
-    font-weight: 750;
-}
-
-.role-switcher-help {
-    display: block;
-    margin: 0 4px 8px;
-    color: var(--text-muted);
-    font-size: 9px;
-    line-height: 1.5;
 }
 
 @media (max-width: 640px) {
