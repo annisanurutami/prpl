@@ -926,17 +926,14 @@ try {
                     throw new RuntimeException('Absensi hanya dapat dicatat untuk siswa tidak hadir pada tanggal hari ini.');
                 }
                 if (has_role('Wali Kelas')) {
-                    $lessonId = (int)($_POST['jadwal_id'] ?? 0);
-                    $lesson = db_all('SELECT j.jadwal_id,j.kelas_id FROM jadwal_pelajaran j JOIN kelas k ON k.kelas_id=j.kelas_id WHERE j.jadwal_id=? AND k.wali_kelas_id=? AND j.tahun_ajaran_id=?', 'iii', [$lessonId, $accountId, $activeAcademicYear['tahun_ajaran_id']]);
-                    if (!$lesson) throw new RuntimeException('Pilih jadwal dari kelas yang Anda walikan.');
-                    $classId = (int)$lesson[0]['kelas_id'];
+                    $studentClass = db_all('SELECT s.kelas_id FROM siswa s JOIN kelas k ON k.kelas_id=s.kelas_id WHERE s.siswa_id=? AND k.wali_kelas_id=?', 'ii', [$studentId, $accountId]);
+                    if (!$studentClass) throw new RuntimeException('Siswa bukan anggota kelas yang Anda walikan.');
+                    $classId = (int)$studentClass[0]['kelas_id'];
                 } else {
                     if (!$classId || !db_all('SELECT kelas_id FROM kelas WHERE kelas_id=?', 'i', [$classId])) throw new RuntimeException('Pilih kelas yang valid.');
                 }
                 if (!db_all('SELECT siswa_id FROM siswa WHERE siswa_id=? AND kelas_id=?', 'ii', [$studentId, $classId])) throw new RuntimeException('Siswa tidak berada di kelas yang dipilih atau dapat Anda kelola.');
-                $existingAttendance = has_role('Wali Kelas')
-                    ? db_all('SELECT presensi_id FROM presensi_siswa WHERE jadwal_id=? AND siswa_id=? AND tanggal=?', 'iis', [$lessonId, $studentId, $date])
-                    : db_all('SELECT presensi_id FROM presensi_siswa WHERE siswa_id=? AND tanggal=? LIMIT 1', 'is', [$studentId, $date]);
+                $existingAttendance = db_all('SELECT presensi_id FROM presensi_siswa WHERE siswa_id=? AND tanggal=? LIMIT 1', 'is', [$studentId, $date]);
                 if ($existingAttendance) {
                     throw new RuntimeException('Absensi siswa pada tanggal ini sudah tercatat.');
                 }
@@ -1726,7 +1723,7 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                 );
             } else {
                 $rows = db_all(
-                    'SELECT DISTINCT p.presensi_id,p.tanggal,s.nama_siswa,COALESCE(m.nama_mapel,"Piket harian") AS nama_mapel,p.status FROM presensi_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id LEFT JOIN jadwal_pelajaran report_j ON report_j.jadwal_id=p.jadwal_id LEFT JOIN mata_pelajaran m ON m.mapel_id=report_j.mapel_id WHERE p.tanggal=? AND p.status<>"Hadir" AND p.status_persetujuan="Disetujui" AND EXISTS (SELECT 1 FROM jadwal_pelajaran own_j WHERE own_j.guru_id=? AND own_j.kelas_id=p.kelas_id AND own_j.tahun_ajaran_id=?) ORDER BY s.nama_siswa LIMIT 100',
+                    'SELECT DISTINCT p.presensi_id,p.tanggal,s.nama_siswa,COALESCE(m.nama_mapel,"Piket harian") AS nama_mapel,p.status FROM presensi_siswa p JOIN siswa s ON s.siswa_id=p.siswa_id LEFT JOIN jadwal_pelajaran report_j ON report_j.jadwal_id=p.jadwal_id LEFT JOIN mata_pelajaran m ON m.mapel_id=report_j.mapel_id WHERE p.tanggal=? AND p.status<>"Hadir" AND p.status_persetujuan="Disetujui" AND EXISTS (SELECT 1 FROM jadwal_pelajaran own_j WHERE own_j.guru_id=? AND own_j.kelas_id=p.kelas_id AND own_j.tahun_ajaran_id=? AND own_j.hari=CASE DAYOFWEEK(p.tanggal) WHEN 2 THEN "Senin" WHEN 3 THEN "Selasa" WHEN 4 THEN "Rabu" WHEN 5 THEN "Kamis" WHEN 6 THEN "Jumat" ELSE "" END) ORDER BY s.nama_siswa LIMIT 100',
                     'sii',
                     [$todayDate, $teacherId, (int)$activeAcademicYear['tahun_ajaran_id']]
                 );
@@ -1754,20 +1751,20 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
                         <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
                         <input type="hidden" name="action" value="save_attendance">
                         <?php if ($isHomeroomAttendance): ?>
-                            <?php select_field('Jadwal di kelas yang saya walikan','jadwal_id',options($lessons,'jadwal_id','label','Pilih jadwal')); ?>
                             <?php select_field('Siswa di kelas yang saya walikan','siswa_id',options($teacherStudents,'siswa_id','nama_siswa','Pilih siswa')); ?>
                         <?php else: ?>
                             <?php select_field('Kelas','kelas_id',options($classes,'kelas_id','label','Pilih kelas'),'id="attendance-class"'); ?>
                             <?php select_field('Siswa','siswa_id','<option value="">Pilih siswa</option>'.$attendanceStudentOptions,'id="attendance-student"'); ?>
                         <?php endif; ?>
-                        <?php field('Tanggal','tanggal','date','value="'.h($todayDate).'" max="'.h($todayDate).'"'); ?>
+                        <?php field('Tanggal','tanggal','date','id="attendance-date" value="'.h($todayDate).'" max="'.h($todayDate).'"'); ?>
+                        <p class="form-hint" id="attendance-weekday" aria-live="polite"></p>
                         <?php select_field('Status ketidakhadiran','status','<option value="">Pilih status</option><option value="Izin">Izin</option><option value="Sakit">Sakit</option><option value="Alpha">Alpha</option>'); ?>
                         <button class="button primary" type="submit"><?= $isHomeroomAttendance ? 'Simpan dan setujui' : 'Kirim untuk persetujuan' ?></button>
                     </form>
-                    <p class="form-hint"><?= $isHomeroomAttendance ? 'Absensi yang dicatat wali kelas langsung disetujui. Daftar siswa dan jadwal hanya dari kelas yang Anda walikan.' : 'Pengajuan hanya untuk tanggal hari ini dan baru terlihat oleh guru mapel setelah disetujui wali kelas.' ?></p>
+                    <p class="form-hint"><?= $isHomeroomAttendance ? 'Pilih siswa dari kelas yang Anda walikan dan alasan ketidakhadirannya. Absensi langsung disetujui.' : 'Pengajuan hanya untuk tanggal hari ini dan baru terlihat oleh guru mapel setelah disetujui wali kelas.' ?></p>
                 </section>
             <?php endif; ?>
-            <section class="panel"><div class="panel-heading"><h2><?= has_role('Guru Mapel') ? 'Siswa Tidak Hadir Hari Ini' : (has_role('Wali Kelas') ? 'Absensi Hari Ini & Menunggu Persetujuan' : 'Pengajuan Absensi Saya') ?></h2></div><?php if (has_role('Guru Mapel')): ?><?php render_table(['Tanggal','Siswa','Mata pelajaran','Status'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status']]; }, $rows)); ?><?php elseif (has_role('Wali Kelas')): ?><?php render_table(['Tanggal','Siswa','Keterangan','Status','Persetujuan','Sumber'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status'],$r['status_persetujuan'],$r['sumber_input']]; }, $rows), $attendanceActions); ?><?php else: ?><?php render_table(['Tanggal','Siswa','Keterangan','Status','Persetujuan'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status'],$r['status_persetujuan']]; }, $rows)); ?><?php endif; ?></section>
+            <section class="panel"><div class="panel-heading"><h2><?= has_role('Guru Mapel') ? 'Siswa Tidak Hadir Hari Ini' : (has_role('Wali Kelas') ? 'Absensi Hari Ini & Menunggu Persetujuan' : 'Pengajuan Absensi Saya') ?></h2></div><?php if (has_role('Guru Mapel')): ?><?php render_table(['Tanggal','Siswa','Keterangan','Status'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status']]; }, $rows)); ?><?php elseif (has_role('Wali Kelas')): ?><?php render_table(['Tanggal','Siswa','Keterangan','Status','Persetujuan','Sumber'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status'],$r['status_persetujuan'],$r['sumber_input']]; }, $rows), $attendanceActions); ?><?php else: ?><?php render_table(['Tanggal','Siswa','Keterangan','Status','Persetujuan'], array_map(static function ($r) { return [$r['tanggal'],$r['nama_siswa'],$r['nama_mapel'],$r['status'],$r['status_persetujuan']]; }, $rows)); ?><?php endif; ?></section>
         <?php elseif ($module === 'nilai'): ?>
             <?php
             $editGradeId = (has_role('Guru Mapel') || has_role('Wali Kelas')) ? (int)($_GET['edit_nilai'] ?? 0) : 0;
@@ -2343,6 +2340,21 @@ $publicLessons = db_all('SELECT j.jadwal_id,k.kelas_id,j.mapel_id,j.guru_id,j.ha
         };
         attendanceClass.addEventListener('change', () => updateAttendanceStudents(true));
         updateAttendanceStudents();
+    }
+    const attendanceDate = document.getElementById('attendance-date');
+    const attendanceWeekday = document.getElementById('attendance-weekday');
+    if (attendanceDate && attendanceWeekday) {
+        const updateAttendanceWeekday = () => {
+            if (!attendanceDate.value) {
+                attendanceWeekday.textContent = '';
+                return;
+            }
+            const [year, month, day] = attendanceDate.value.split('-').map(Number);
+            const date = new Date(year, month - 1, day);
+            attendanceWeekday.textContent = `Hari: ${date.toLocaleDateString('id-ID', { weekday: 'long' })}`;
+        };
+        attendanceDate.addEventListener('change', updateAttendanceWeekday);
+        updateAttendanceWeekday();
     }
     const styledSelects = [];
     let styledSelectSequence = 0;
